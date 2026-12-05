@@ -50,7 +50,7 @@ The sample app is **Bookinfo**. The `reviews` service has three versions, which 
 
 ## Prerequisites
 
-- `kubectl`, `istioctl` (1.32.x), and `jq` installed locally
+- `kubectl` and `istioctl` (1.32.x) installed locally
 - Cluster-admin access to your GKE cluster
 - Istio installed in **sidecar mode** (`istio-system` namespace, with `istio-ingressgateway`)
 
@@ -112,54 +112,14 @@ Exercise 2 depends on explicit visibility, so set it now regardless of mesh defa
 kubectl -n lab-tm annotate svc reviews networking.istio.io/exportTo='*' --overwrite
 ```
 
-### 0.5 Define helper functions
-
-Paste these into your shell. You will use them throughout the lab. `call` and `code` each send a **single** request, so to see how traffic is spread, run the command several times by hand (about 5 times).
-
-```bash
-# Send ONE request to reviews and print which version answered.
-# Usage: call [client-namespace] [extra curl args]
-call() {
-  local ns="${1:-lab-tm}"
-  [ $# -gt 0 ] && shift
-  kubectl -n "$ns" exec curl -c curl -- curl -s "$@" http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'
-}
-
-# Send ONE request to reviews and print the HTTP status code.
-code() {
-  kubectl -n lab-tm exec curl -c curl -- curl -s -o /dev/null -w "%{http_code}\n" http://reviews.lab-tm:9080/reviews/0
-}
-
-# Show the Envoy cluster each route to 'reviews' sends traffic to, as seen by productpage
-route_of() {
-  istioctl proxy-config routes deploy/productpage-v1 -n lab-tm --name 9080 -o json \
-  | jq -r '.[].virtualHosts[] | select(.name|startswith("reviews.lab-tm"))
-           | .routes[] | (.route.cluster // (.route.weightedClusters.clusters[] | .name+" weight="+(.weight|tostring)))'
-}
-
-# Show the connection-pool limit applied to each 'reviews' cluster in a given proxy.
-# Usage: maxconn <pod> <namespace>
-maxconn() {
-  istioctl proxy-config cluster "$1" -n "$2" --fqdn reviews.lab-tm.svc.cluster.local -o json \
-  | jq -r '.[] | [.name, (.circuitBreakers.thresholds[0].maxConnections // "none")] | @tsv'
-}
-
-# Wipe all Istio traffic config from the lab namespaces (use between exercises)
-reset() {
-  kubectl -n lab-tm     delete virtualservice,destinationrule,gateway --all --ignore-not-found
-  kubectl -n lab-client delete virtualservice,destinationrule,gateway --all --ignore-not-found
-  kubectl -n lab-other  delete virtualservice,destinationrule,gateway --all --ignore-not-found
-}
-```
-
-### 0.6 Baseline: Istio's default behaviour
+### 0.5 Baseline: Istio's default behaviour
 
 With no `VirtualService` or `DestinationRule`, traffic is spread across all versions:
 
 Run this command **5 times**, one after another:
 
 ```bash
-call
+kubectl -n lab-tm exec curl -c curl -- curl -s http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'
 ```
 
 **Expected:** across the 5 runs you see `reviews-v1`, `reviews-v2` and `reviews-v3` all appear.
@@ -175,7 +135,7 @@ call
 ### 1.1 Create the trap: a subset-only policy and no VirtualService
 
 ```bash
-reset
+kubectl -n lab-tm delete virtualservice,destinationrule,gateway --all --ignore-not-found
 
 kubectl apply -n lab-tm -f - <<'EOF'
 apiVersion: networking.istio.io/v1
@@ -208,7 +168,7 @@ The intent: "limit `v1` to 100 connections".
 **Which cluster do requests go to?**
 
 ```bash
-route_of
+istioctl proxy-config routes deploy/productpage-v1 -n lab-tm --name 9080 -o json | grep -o 'outbound|9080|[a-z0-9]*|reviews[^"]*'
 ```
 
 **Expected:** `outbound|9080||reviews.lab-tm.svc.cluster.local`, the default cluster **with no subset**.
@@ -216,24 +176,28 @@ route_of
 **Which clusters carry the 100-connection limit?**
 
 ```bash
-maxconn deploy/productpage-v1 lab-tm
+istioctl proxy-config cluster deploy/productpage-v1 -n lab-tm --fqdn reviews.lab-tm.svc.cluster.local -o json | grep -E '"name": "outbound|maxConnections'
 ```
 
-**Expected (shape):**
+**Expected (shape):** each cluster name is followed by its `maxConnections` value:
 
 ```
-outbound|9080||reviews.lab-tm.svc.cluster.local     4294967295   <- default cluster, unlimited
-outbound|9080|v1|reviews.lab-tm.svc.cluster.local   100          <- policy exists here...
-outbound|9080|v2|reviews.lab-tm.svc.cluster.local   4294967295
-outbound|9080|v3|reviews.lab-tm.svc.cluster.local   4294967295
+"name": "outbound|9080||reviews.lab-tm.svc.cluster.local",     <- default cluster
+"maxConnections": 4294967295,                                  <- unlimited
+"name": "outbound|9080|v1|reviews.lab-tm.svc.cluster.local",
+"maxConnections": 100,                                         <- policy exists here...
+"name": "outbound|9080|v2|reviews.lab-tm.svc.cluster.local",
+"maxConnections": 4294967295,
+"name": "outbound|9080|v3|reviews.lab-tm.svc.cluster.local",
+"maxConnections": 4294967295,
 ```
 
-(Some versions print `none` instead of `4294967295`; both mean "no limit set".)
+`4294967295` means "no limit set". If a cluster has no `maxConnections` line at all, that also means no limit.
 
 The policy exists on the `v1` cluster, but traffic goes to the default cluster, so **the policy is never used**. Confirm traffic is still spread over all versions. Run it 5 times:
 
 ```bash
-call
+kubectl -n lab-tm exec curl -c curl -- curl -s http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'
 ```
 
 > **Question 1:** Why does `v1` receiving some of the traffic not mean the policy applies?
@@ -265,7 +229,7 @@ spec:
       version: v3
 EOF
 
-maxconn deploy/productpage-v1 lab-tm
+istioctl proxy-config cluster deploy/productpage-v1 -n lab-tm --fqdn reviews.lab-tm.svc.cluster.local -o json | grep -E '"name": "outbound|maxConnections'
 ```
 
 **Expected:** every cluster, including the default one, shows `100`. The policy now applies to any version.
@@ -288,27 +252,27 @@ spec:
         subset: v1
 EOF
 
-route_of
-call        # run 5 times
+istioctl proxy-config routes deploy/productpage-v1 -n lab-tm --name 9080 -o json | grep -o 'outbound|9080|[a-z0-9]*|reviews[^"]*'
+kubectl -n lab-tm exec curl -c curl -- curl -s http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'        # run 5 times
 ```
 
 **Expected:**
-- `route_of` prints `outbound|9080|v1|reviews.lab-tm.svc.cluster.local`
-- every `call` returns `reviews-v1`
+- the route command prints `outbound|9080|v1|reviews.lab-tm.svc.cluster.local`
+- every request returns `reviews-v1`
 
 ### 1.5 Prove the value: a new version cannot leak traffic
 
 Simulate "deploying a new version". `reviews-v2` and `reviews-v3` are already running, but with the default route nobody reaches them. Confirm:
 
 ```bash
-call        # run 5 times: always reviews-v1
+kubectl -n lab-tm exec curl -c curl -- curl -s http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'        # run 5 times: always reviews-v1
 ```
 
 Now consider the alternative world with no `VirtualService`. Remove it and look again:
 
 ```bash
 kubectl -n lab-tm delete virtualservice reviews
-call        # run 5 times: v1, v2 and v3 all appear again
+kubectl -n lab-tm exec curl -c curl -- curl -s http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'        # run 5 times: v1, v2 and v3 all appear again
 ```
 
 ### 1.6 Task: apply default routes for the whole app
@@ -344,11 +308,11 @@ In this lab the client is in `lab-client` and the service (`reviews`) is in `lab
 ### 2.1 Reset and make a baseline
 
 ```bash
-reset
-maxconn curl lab-client
+kubectl -n lab-tm delete virtualservice,destinationrule,gateway --all --ignore-not-found
+istioctl proxy-config cluster curl -n lab-client --fqdn reviews.lab-tm.svc.cluster.local -o json | grep -E '"name": "outbound|maxConnections'
 ```
 
-**Expected:** a single cluster with no limit (`4294967295` or `none`).
+**Expected:** a single cluster with no limit (`maxConnections` is `4294967295`, or the line is absent).
 
 ### 2.2 Placement 1: DestinationRule in an unrelated namespace
 
@@ -368,7 +332,7 @@ spec:
 EOF
 
 sleep 5
-maxconn curl lab-client
+istioctl proxy-config cluster curl -n lab-client --fqdn reviews.lab-tm.svc.cluster.local -o json | grep -E '"name": "outbound|maxConnections'
 ```
 
 **Expected:** limit is **not** 7. The rule is exported to `lab-client`, but `lab-other` is not on the lookup path (client ns, service ns, root ns), so it is ignored.
@@ -396,8 +360,11 @@ spec:
 EOF
 
 sleep 5
-echo "--- client in lab-client:"; maxconn curl lab-client
-echo "--- productpage in lab-tm:"; maxconn deploy/productpage-v1 lab-tm
+# Client in lab-client:
+istioctl proxy-config cluster curl -n lab-client --fqdn reviews.lab-tm.svc.cluster.local -o json | grep -E '"name": "outbound|maxConnections'
+
+# productpage in lab-tm:
+istioctl proxy-config cluster deploy/productpage-v1 -n lab-tm --fqdn reviews.lab-tm.svc.cluster.local -o json | grep -E '"name": "outbound|maxConnections'
 ```
 
 **Expected:**
@@ -421,8 +388,11 @@ spec:
 EOF
 
 sleep 5
-echo "--- client in lab-client:"; maxconn curl lab-client
-echo "--- productpage in lab-tm:"; maxconn deploy/productpage-v1 lab-tm
+# Client in lab-client:
+istioctl proxy-config cluster curl -n lab-client --fqdn reviews.lab-tm.svc.cluster.local -o json | grep -E '"name": "outbound|maxConnections'
+
+# productpage in lab-tm:
+istioctl proxy-config cluster deploy/productpage-v1 -n lab-tm --fqdn reviews.lab-tm.svc.cluster.local -o json | grep -E '"name": "outbound|maxConnections'
 ```
 
 **Expected:**
@@ -434,7 +404,7 @@ Delete the client-side rule:
 ```bash
 kubectl -n lab-client delete destinationrule reviews-client-side
 sleep 5
-maxconn curl lab-client
+istioctl proxy-config cluster curl -n lab-client --fqdn reviews.lab-tm.svc.cluster.local -o json | grep -E '"name": "outbound|maxConnections'
 ```
 
 **Expected:** now **9**. This is the recommended pattern: put the `DestinationRule` in the **same namespace as the service**, so it applies to clients in every namespace.
@@ -445,7 +415,7 @@ maxconn curl lab-client
 ### 2.5 Restrict a VirtualService with `exportTo: ["."]`
 
 ```bash
-reset
+kubectl -n lab-tm delete virtualservice,destinationrule,gateway --all --ignore-not-found
 
 kubectl apply -n lab-tm -f - <<'EOF'
 apiVersion: networking.istio.io/v1
@@ -477,10 +447,10 @@ EOF
 
 sleep 5
 # Client in lab-tm (same namespace). Run 5 times:
-call lab-tm
+kubectl -n lab-tm exec curl -c curl -- curl -s http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'
 
 # Client in lab-client (other namespace). Run 5 times:
-call lab-client
+kubectl -n lab-client exec curl -c curl -- curl -s http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'
 ```
 
 **Expected:**
@@ -492,7 +462,7 @@ Now widen the export:
 ```bash
 kubectl -n lab-tm patch virtualservice reviews-private --type=merge -p '{"spec":{"exportTo":["*"]}}'
 sleep 5
-call lab-client        # run 5 times
+kubectl -n lab-client exec curl -c curl -- curl -s http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'        # run 5 times
 ```
 
 **Expected:** `lab-client` now sees **only `reviews-v3`**.
@@ -532,7 +502,7 @@ kubectl -n lab-tm annotate svc reviews networking.istio.io/exportTo='*' --overwr
 ### 3.1 Expose the app through the ingress gateway
 
 ```bash
-reset
+kubectl -n lab-tm delete virtualservice,destinationrule,gateway --all --ignore-not-found
 
 kubectl apply -n lab-tm -f - <<'EOF'
 apiVersion: networking.istio.io/v1
@@ -639,12 +609,10 @@ curl -s -H 'Host: myapp.example.com' localhost:8080/details/0
 **Expected:** JSON with book details. Look at the merged route table on the gateway:
 
 ```bash
-istioctl proxy-config routes deploy/istio-ingressgateway -n istio-system --name http.80 -o json \
- | jq -r '.[].virtualHosts[] | select(.domains|index("myapp.example.com"))
-          | .routes[] | [(.match.prefix // .match.path // "?"), .route.cluster] | @tsv'
+istioctl proxy-config routes deploy/istio-ingressgateway -n istio-system --name http.80 | grep myapp.example.com
 ```
 
-**Expected:** all your match rules from the three `VirtualService`s listed together.
+**Expected:** one line per match rule (shown in the `MATCH` column), each pointing to its own `VirtualService`, all listed together for `myapp.example.com`.
 
 ### 3.4 Caveat 1: only one catch-all rule
 
@@ -676,9 +644,7 @@ spec:
 EOF
 
 sleep 5
-istioctl proxy-config routes deploy/istio-ingressgateway -n istio-system --name http.80 -o json \
- | jq -r '.[].virtualHosts[] | select(.domains|index("myapp.example.com"))
-          | .routes[] | [(.match.prefix // .match.path // "?"), .route.cluster] | @tsv'
+istioctl proxy-config routes deploy/istio-ingressgateway -n istio-system --name http.80 | grep myapp.example.com
 
 curl -s -o /dev/null -w '%{http_code}\n' -H 'Host: myapp.example.com' localhost:8080/
 curl -s -H 'Host: myapp.example.com' localhost:8080/ | head -c 150
@@ -749,8 +715,8 @@ Test the behaviour:
 
 ```bash
 # Run each of these 5 times:
-call lab-tm -H 'end-user: jason'
-call lab-tm
+kubectl -n lab-tm exec curl -c curl -- curl -s -H 'end-user: jason' http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'
+kubectl -n lab-tm exec curl -c curl -- curl -s http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'
 ```
 
 **Expected:** the two rule sets are **not merged**. Only one `VirtualService` is honoured, so the `jason` header either never reaches `v2` or everyone gets `v2`.
@@ -778,8 +744,8 @@ spec:
 EOF
 
 sleep 5
-call lab-tm -H 'end-user: jason'    # run 5 times: v2 only
-call lab-tm                         # run 5 times: v1 only
+kubectl -n lab-tm exec curl -c curl -- curl -s -H 'end-user: jason' http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'    # run 5 times: v2 only
+kubectl -n lab-tm exec curl -c curl -- curl -s http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'                         # run 5 times: v1 only
 istioctl analyze -n lab-tm          # clean
 ```
 
@@ -817,7 +783,7 @@ spec:
 EOF
 
 sleep 5
-maxconn deploy/productpage-v1 lab-tm
+istioctl proxy-config cluster deploy/productpage-v1 -n lab-tm --fqdn reviews.lab-tm.svc.cluster.local -o json | grep -E '"name": "outbound|maxConnections'
 ```
 
 **Expected:**
@@ -848,9 +814,10 @@ maxconn deploy/productpage-v1 lab-tm
 
 ### 4.1 Prepare a stable starting point
 
+Stop the port-forward from Exercise 3 (press `Ctrl+C` in that terminal), then run:
+
 ```bash
-reset
-kill %1 2>/dev/null   # stop port-forward if it was a background job; otherwise close that terminal
+kubectl -n lab-tm delete virtualservice,destinationrule,gateway --all --ignore-not-found
 
 kubectl apply -n lab-tm -f - <<'EOF'
 apiVersion: networking.istio.io/v1
@@ -875,8 +842,8 @@ spec:
 EOF
 
 sleep 5
-call     # run 5 times: only reviews-v1
-code     # run 5 times
+kubectl -n lab-tm exec curl -c curl -- curl -s http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'     # run 5 times: only reviews-v1
+kubectl -n lab-tm exec curl -c curl -- curl -s -o /dev/null -w "%{http_code}\n" http://reviews.lab-tm:9080/reviews/0     # run 5 times
 ```
 
 **Expected:** `200` every time.
@@ -899,12 +866,12 @@ spec:
 EOF
 
 sleep 3
-code        # run 5 times
+kubectl -n lab-tm exec curl -c curl -- curl -s -o /dev/null -w "%{http_code}\n" http://reviews.lab-tm:9080/reviews/0        # run 5 times
 istioctl analyze -n lab-tm
 ```
 
 **Expected:**
-- `code` prints **503**
+- the status code is **503**
 - `istioctl analyze` reports a missing referenced subset (`IST0101 ReferencedResourceNotFound`)
 
 Recover by adding the subset:
@@ -924,7 +891,7 @@ spec:
 EOF
 
 sleep 5
-code        # run 5 times: 200 again
+kubectl -n lab-tm exec curl -c curl -- curl -s -o /dev/null -w "%{http_code}\n" http://reviews.lab-tm:9080/reviews/0        # run 5 times: 200 again
 ```
 
 Reset to `v1` for the next test:
@@ -945,7 +912,7 @@ EOF
 
 ### 4.3 Make-before-break: ADDING a subset
 
-First remove `v3` from the `DestinationRule` (the `VirtualService` already points to `v1`, so this is safe), then add it back using the safe order. Run `code` after each step to confirm you never get a non-200 response.
+First remove `v3` from the `DestinationRule` (the `VirtualService` already points to `v1`, so this is safe), then add it back using the safe order. Send the status-code request after each step to confirm you never get a non-200 response.
 
 **Step 0: remove v3 (nothing routes to it)**
 
@@ -963,7 +930,7 @@ spec:
 EOF
 
 sleep 5
-code
+kubectl -n lab-tm exec curl -c curl -- curl -s -o /dev/null -w "%{http_code}\n" http://reviews.lab-tm:9080/reviews/0
 ```
 
 **Step 1: add the NEW subset to the DestinationRule first**
@@ -982,14 +949,14 @@ spec:
   - {name: v3, labels: {version: v3}}
 EOF
 
-code
+kubectl -n lab-tm exec curl -c curl -- curl -s -o /dev/null -w "%{http_code}\n" http://reviews.lab-tm:9080/reviews/0
 ```
 
 **Step 2: wait for propagation to the sidecars**
 
 ```bash
 sleep 10
-code
+kubectl -n lab-tm exec curl -c curl -- curl -s -o /dev/null -w "%{http_code}\n" http://reviews.lab-tm:9080/reviews/0
 ```
 
 **Step 3: only now point the VirtualService at the new subset**
@@ -1008,8 +975,8 @@ spec:
 EOF
 
 sleep 5
-call        # run 5 times: only reviews-v3
-code        # run 5 times
+kubectl -n lab-tm exec curl -c curl -- curl -s http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'        # run 5 times: only reviews-v3
+kubectl -n lab-tm exec curl -c curl -- curl -s -o /dev/null -w "%{http_code}\n" http://reviews.lab-tm:9080/reviews/0        # run 5 times
 ```
 
 **Expected:** `200` after every step, never `503`.
@@ -1033,14 +1000,14 @@ spec:
     - destination: {host: reviews, subset: v1}
 EOF
 
-code
+kubectl -n lab-tm exec curl -c curl -- curl -s -o /dev/null -w "%{http_code}\n" http://reviews.lab-tm:9080/reviews/0
 ```
 
 **Step 2: wait for propagation**
 
 ```bash
 sleep 10
-code
+kubectl -n lab-tm exec curl -c curl -- curl -s -o /dev/null -w "%{http_code}\n" http://reviews.lab-tm:9080/reviews/0
 ```
 
 **Step 3: now remove the unused subset**
@@ -1059,8 +1026,8 @@ spec:
 EOF
 
 sleep 5
-call        # run 5 times: only reviews-v1
-code        # run 5 times
+kubectl -n lab-tm exec curl -c curl -- curl -s http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'        # run 5 times: only reviews-v1
+kubectl -n lab-tm exec curl -c curl -- curl -s -o /dev/null -w "%{http_code}\n" http://reviews.lab-tm:9080/reviews/0        # run 5 times
 ```
 
 **Expected:** `200` after every step, never `503`.
@@ -1129,11 +1096,10 @@ istioctl proxy-status
 |---------|--------------|-----|
 | Pods show `1/1`, no sidecar | Namespace not labelled, or pods created before the label | Label the namespace, then `kubectl rollout restart` (for `kubectl run` pods: delete and recreate) |
 | `403 RBAC: access denied` | A `deny-all` AuthorizationPolicy is active | Remove it for this lab, or add allow rules |
-| `call` prints nothing | Curl pod not ready, or service not visible to that namespace | Check `kubectl get pods`, and that `reviews` is annotated `exportTo: "*"` |
+| The version request prints nothing | Curl pod not ready, or service not visible to that namespace | Check `kubectl get pods`, and that `reviews` is annotated `exportTo: "*"` |
 | Config change has no effect | Propagation delay | Wait 5 to 10 seconds and check `istioctl proxy-status` |
 | Gateway test returns 404 | Wrong `Host` header, or port-forward not running | Use `-H 'Host: myapp.example.com'` and keep the port-forward terminal open |
 | Injection hangs on a private GKE cluster | Firewall blocks the control plane to port 15017 | Open TCP 15017 from the control plane CIDR to the nodes |
-| `jq: error` in helper functions | Output shape differs by Istio version | Run the underlying `istioctl` command with `-o json` and adjust the filter |
 
 ## Further reading
 
