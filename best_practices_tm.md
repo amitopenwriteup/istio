@@ -114,15 +114,20 @@ kubectl -n lab-tm annotate svc reviews networking.istio.io/exportTo='*' --overwr
 
 ### 0.5 Define helper functions
 
-Paste these into your shell. You will use them throughout the lab.
+Paste these into your shell. You will use them throughout the lab. `call` and `code` each send a **single** request, so to see how traffic is spread, run the command several times by hand (about 5 times).
 
 ```bash
-# Count which reviews versions answer 20 requests. Usage: versions [client-namespace] [extra curl args]
-versions() {
-  local ns="${1:-lab-tm}"; shift
-  kubectl -n "$ns" exec curl -c curl -- sh -c \
-    "for i in \$(seq 1 20); do curl -s $* http://reviews.lab-tm:9080/reviews/0; echo; done" \
-    | grep -o 'reviews-v[0-9]' | sort | uniq -c
+# Send ONE request to reviews and print which version answered.
+# Usage: call [client-namespace] [extra curl args]
+call() {
+  local ns="${1:-lab-tm}"
+  [ $# -gt 0 ] && shift
+  kubectl -n "$ns" exec curl -c curl -- curl -s "$@" http://reviews.lab-tm:9080/reviews/0 | grep -o 'reviews-v[0-9]'
+}
+
+# Send ONE request to reviews and print the HTTP status code.
+code() {
+  kubectl -n lab-tm exec curl -c curl -- curl -s -o /dev/null -w "%{http_code}\n" http://reviews.lab-tm:9080/reviews/0
 }
 
 # Show the Envoy cluster each route to 'reviews' sends traffic to, as seen by productpage
@@ -141,9 +146,9 @@ maxconn() {
 
 # Wipe all Istio traffic config from the lab namespaces (use between exercises)
 reset() {
-  for ns in lab-tm lab-client lab-other; do
-    kubectl -n $ns delete virtualservice,destinationrule,gateway --all --ignore-not-found
-  done
+  kubectl -n lab-tm     delete virtualservice,destinationrule,gateway --all --ignore-not-found
+  kubectl -n lab-client delete virtualservice,destinationrule,gateway --all --ignore-not-found
+  kubectl -n lab-other  delete virtualservice,destinationrule,gateway --all --ignore-not-found
 }
 ```
 
@@ -151,11 +156,13 @@ reset() {
 
 With no `VirtualService` or `DestinationRule`, traffic is spread across all versions:
 
+Run this command **5 times**, one after another:
+
 ```bash
-versions
+call
 ```
 
-**Expected:** roughly equal counts for `reviews-v1`, `reviews-v2`, `reviews-v3`.
+**Expected:** across the 5 runs you see `reviews-v1`, `reviews-v2` and `reviews-v3` all appear.
 
 > **Checkpoint:** Nothing guarantees this stays true. As soon as you deploy a new version, it immediately receives traffic. Exercise 1 explains how to prevent that.
 
@@ -223,10 +230,10 @@ outbound|9080|v3|reviews.lab-tm.svc.cluster.local   4294967295
 
 (Some versions print `none` instead of `4294967295`; both mean "no limit set".)
 
-The policy exists on the `v1` cluster, but traffic goes to the default cluster, so **the policy is never used**. Confirm traffic is still spread over all versions:
+The policy exists on the `v1` cluster, but traffic goes to the default cluster, so **the policy is never used**. Confirm traffic is still spread over all versions. Run it 5 times:
 
 ```bash
-versions
+call
 ```
 
 > **Question 1:** Why does `v1` receiving some of the traffic not mean the policy applies?
@@ -282,26 +289,26 @@ spec:
 EOF
 
 route_of
-versions
+call        # run 5 times
 ```
 
 **Expected:**
 - `route_of` prints `outbound|9080|v1|reviews.lab-tm.svc.cluster.local`
-- `versions` shows **only** `reviews-v1`
+- every `call` returns `reviews-v1`
 
 ### 1.5 Prove the value: a new version cannot leak traffic
 
 Simulate "deploying a new version". `reviews-v2` and `reviews-v3` are already running, but with the default route nobody reaches them. Confirm:
 
 ```bash
-versions        # only v1
+call        # run 5 times: always reviews-v1
 ```
 
 Now consider the alternative world with no `VirtualService`. Remove it and look again:
 
 ```bash
 kubectl -n lab-tm delete virtualservice reviews
-versions        # v1, v2, v3 all receive traffic again
+call        # run 5 times: v1, v2 and v3 all appear again
 ```
 
 ### 1.6 Task: apply default routes for the whole app
@@ -469,20 +476,23 @@ spec:
 EOF
 
 sleep 5
-echo "--- client in lab-tm (same namespace):";  versions lab-tm
-echo "--- client in lab-client (other namespace):"; versions lab-client
+# Client in lab-tm (same namespace). Run 5 times:
+call lab-tm
+
+# Client in lab-client (other namespace). Run 5 times:
+call lab-client
 ```
 
 **Expected:**
 - `lab-tm` client: **only `reviews-v3`**. The route applies.
-- `lab-client` client: **v1, v2, v3 mixed**. The `VirtualService` is not exported there, so default routing applies.
+- `lab-client` client: **v1, v2, v3 mixed** across the 5 runs. The `VirtualService` is not exported there, so default routing applies.
 
 Now widen the export:
 
 ```bash
 kubectl -n lab-tm patch virtualservice reviews-private --type=merge -p '{"spec":{"exportTo":["*"]}}'
 sleep 5
-versions lab-client
+call lab-client        # run 5 times
 ```
 
 **Expected:** `lab-client` now sees **only `reviews-v3`**.
@@ -738,8 +748,9 @@ istioctl analyze -n lab-tm
 Test the behaviour:
 
 ```bash
-versions lab-tm "-H 'end-user: jason'"
-versions lab-tm
+# Run each of these 5 times:
+call lab-tm -H 'end-user: jason'
+call lab-tm
 ```
 
 **Expected:** the two rule sets are **not merged**. Only one `VirtualService` is honoured, so the `jason` header either never reaches `v2` or everyone gets `v2`.
@@ -767,9 +778,9 @@ spec:
 EOF
 
 sleep 5
-versions lab-tm "-H 'end-user: jason'"    # v2 only
-versions lab-tm                            # v1 only
-istioctl analyze -n lab-tm                 # clean
+call lab-tm -H 'end-user: jason'    # run 5 times: v2 only
+call lab-tm                         # run 5 times: v1 only
+istioctl analyze -n lab-tm          # clean
 ```
 
 ### 3.7 DestinationRule fragments (these DO merge in sidecars)
@@ -864,21 +875,11 @@ spec:
 EOF
 
 sleep 5
-versions     # only v1
+call     # run 5 times: only reviews-v1
+code     # run 5 times
 ```
 
-Define a status-code probe:
-
-```bash
-status() {
-  kubectl -n lab-tm exec curl -c curl -- sh -c \
-   'for i in $(seq 1 10); do curl -s -o /dev/null -w "%{http_code}\n" http://reviews:9080/reviews/0; done' \
-   | sort | uniq -c
-}
-status
-```
-
-**Expected:** `10 200`.
+**Expected:** `200` every time.
 
 ### 4.2 Break it on purpose: route to a subset that does not exist yet
 
@@ -898,12 +899,12 @@ spec:
 EOF
 
 sleep 3
-status
+code        # run 5 times
 istioctl analyze -n lab-tm
 ```
 
 **Expected:**
-- `status` shows **503** responses
+- `code` prints **503**
 - `istioctl analyze` reports a missing referenced subset (`IST0101 ReferencedResourceNotFound`)
 
 Recover by adding the subset:
@@ -923,7 +924,7 @@ spec:
 EOF
 
 sleep 5
-status        # 200s again
+code        # run 5 times: 200 again
 ```
 
 Reset to `v1` for the next test:
@@ -944,20 +945,11 @@ EOF
 
 ### 4.3 Make-before-break: ADDING a subset
 
-To demonstrate the safe sequence, first remove `v3` from the `DestinationRule` (the VirtualService already points to `v1`, so this is safe), then add it back properly.
+First remove `v3` from the `DestinationRule` (the `VirtualService` already points to `v1`, so this is safe), then add it back using the safe order. Run `code` after each step to confirm you never get a non-200 response.
 
-**Terminal 2: start continuous load (runs about 60 seconds):**
-
-```bash
-kubectl -n lab-tm exec curl -c curl -- sh -c \
- 'for i in $(seq 1 300); do curl -s -o /dev/null -w "%{http_code}\n" http://reviews:9080/reviews/0; sleep 0.2; done' \
- | sort | uniq -c
-```
-
-**Terminal 1: run the three steps while the load runs:**
+**Step 0: remove v3 (nothing routes to it)**
 
 ```bash
-# Step 0: remove v3 (nothing routes to it)
 kubectl apply -n lab-tm -f - <<'EOF'
 apiVersion: networking.istio.io/v1
 kind: DestinationRule
@@ -969,9 +961,14 @@ spec:
   - {name: v1, labels: {version: v1}}
   - {name: v2, labels: {version: v2}}
 EOF
-sleep 5
 
-# Step 1: add the NEW subset to the DestinationRule first
+sleep 5
+code
+```
+
+**Step 1: add the NEW subset to the DestinationRule first**
+
+```bash
 kubectl apply -n lab-tm -f - <<'EOF'
 apiVersion: networking.istio.io/v1
 kind: DestinationRule
@@ -985,10 +982,19 @@ spec:
   - {name: v3, labels: {version: v3}}
 EOF
 
-# Step 2: wait for propagation to the sidecars
-sleep 10
+code
+```
 
-# Step 3: only now point the VirtualService at it
+**Step 2: wait for propagation to the sidecars**
+
+```bash
+sleep 10
+code
+```
+
+**Step 3: only now point the VirtualService at the new subset**
+
+```bash
 kubectl apply -n lab-tm -f - <<'EOF'
 apiVersion: networking.istio.io/v1
 kind: VirtualService
@@ -1000,16 +1006,21 @@ spec:
   - route:
     - destination: {host: reviews, subset: v3}
 EOF
+
+sleep 5
+call        # run 5 times: only reviews-v3
+code        # run 5 times
 ```
 
-**Expected (terminal 2):** `300 200`, **zero** non-200 responses.
+**Expected:** `200` after every step, never `503`.
 
 ### 4.4 Make-before-break: REMOVING a subset
 
 The order reverses: **VirtualService first, then DestinationRule.**
 
+**Step 1: stop routing to v3**
+
 ```bash
-# Step 1: stop routing to v3
 kubectl apply -n lab-tm -f - <<'EOF'
 apiVersion: networking.istio.io/v1
 kind: VirtualService
@@ -1022,10 +1033,19 @@ spec:
     - destination: {host: reviews, subset: v1}
 EOF
 
-# Step 2: wait for propagation
-sleep 10
+code
+```
 
-# Step 3: now remove the unused subset
+**Step 2: wait for propagation**
+
+```bash
+sleep 10
+code
+```
+
+**Step 3: now remove the unused subset**
+
+```bash
 kubectl apply -n lab-tm -f - <<'EOF'
 apiVersion: networking.istio.io/v1
 kind: DestinationRule
@@ -1037,9 +1057,13 @@ spec:
   - {name: v1, labels: {version: v1}}
   - {name: v2, labels: {version: v2}}
 EOF
+
+sleep 5
+call        # run 5 times: only reviews-v1
+code        # run 5 times
 ```
 
-Run the load test from 4.3 again in terminal 2 while you do this. **Expected:** zero non-200 responses.
+**Expected:** `200` after every step, never `503`.
 
 ### 4.5 The rules to remember
 
@@ -1105,7 +1129,7 @@ istioctl proxy-status
 |---------|--------------|-----|
 | Pods show `1/1`, no sidecar | Namespace not labelled, or pods created before the label | Label the namespace, then `kubectl rollout restart` (for `kubectl run` pods: delete and recreate) |
 | `403 RBAC: access denied` | A `deny-all` AuthorizationPolicy is active | Remove it for this lab, or add allow rules |
-| `versions` prints nothing | Curl pod not ready, or service not visible to that namespace | Check `kubectl get pods`, and that `reviews` is annotated `exportTo: "*"` |
+| `call` prints nothing | Curl pod not ready, or service not visible to that namespace | Check `kubectl get pods`, and that `reviews` is annotated `exportTo: "*"` |
 | Config change has no effect | Propagation delay | Wait 5 to 10 seconds and check `istioctl proxy-status` |
 | Gateway test returns 404 | Wrong `Host` header, or port-forward not running | Use `-H 'Host: myapp.example.com'` and keep the port-forward terminal open |
 | Injection hangs on a private GKE cluster | Firewall blocks the control plane to port 15017 | Open TCP 15017 from the control plane CIDR to the nodes |
